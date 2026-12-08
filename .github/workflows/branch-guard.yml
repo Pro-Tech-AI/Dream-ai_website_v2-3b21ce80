@@ -6,7 +6,8 @@ on:
     # edited: retargeting a PR to another base re-runs it against the new base.
     # closed: a PR's check result is shared with every other PR from the same branch,
     # so closing a refused one re-runs the check to clear the others.
-    types: [opened, synchronize, reopened, edited, labeled, unlabeled, closed]
+    # ready_for_review/converted_to_draft: the release sync PR must stay a draft.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, closed, ready_for_review, converted_to_draft]
   # A review re-runs the check, so an approval given after release-override was
   # added can lift the freeze (see below).
   pull_request_review:
@@ -114,6 +115,37 @@ jobs:
             esac
           }
 
+          # The release -> dev sync PR is built by the release rollout's resolver, because
+          # git's own merge between these branches can quietly put back old versions of
+          # files. It may merge only once the resolver has checked the commit it is at now,
+          # which the resolver records in the PR body. Read the body live: a run started
+          # by a push sees the mark the resolver writes straight after it. It stays a draft
+          # until `rollout.py finish` marks it ready and merges it in one call, as a merge
+          # commit; a Ready click would let dev's auto-merge squash it.
+          SYNC=bugfix/sync-release-into-dev
+          check_sync () {
+            local out state draft body
+            out=$(gh api "repos/$REPO/pulls/$1" --jq '(.state // "open") + " " + ((.draft // false) | tostring) + "\n" + (.body // "")' 2>/dev/null) || {
+              refuse "$1" "$SYNC" dev "could not read this PR to check the sync. Re-run this check."
+              return 1; }
+            out=${out//$'\r'/}
+            state=${out%%$'\n'*}
+            body=${out#*$'\n'}
+            draft=${state#* }
+            state=${state%% *}
+            # merged or closed: nothing left to guard, and reopening runs this again
+            [ "$state" = open ] || return 0
+            if [ "$draft" != true ]; then
+              refuse "$1" "$SYNC" dev "this sync PR was marked ready by hand. Convert it back to a draft: the rollout merges it itself, as a merge commit, once its checks pass."
+              return 1
+            fi
+            case "$body" in
+              *"<!-- sync-resolved: $HEAD_SHA -->"*) return 0 ;;
+            esac
+            refuse "$1" "$SYNC" dev "the release rollout's resolver hasn't checked this sync PR at its current commit. Leave it as a draft: the rollout checks it, marks it and merges it."
+            return 1
+          }
+
           # check BASE HEAD PR LABELS: may HEAD go into BASE?
           check () {
             local base="$1" head="$2" pr="$3" labels="$4"
@@ -131,7 +163,8 @@ jobs:
                 case "$head" in
                   feature/*|bugfix/*|hotfix/*|dependabot/*) : ;;
                   *) refuse "$pr" "$head" "$base" "dev only accepts feature/*, bugfix/*, hotfix/* and dependabot/*."; return 1 ;;
-                esac ;;
+                esac
+                [ "$head" != "$SYNC" ] || check_sync "$pr" || return 1 ;;
             esac
             return 0
           }
@@ -151,8 +184,17 @@ jobs:
             IFS=$'\t' read -r n b l <<< "$row"
             if check "$b" "$HEAD" "$n" "$l"; then echo "PR #$n: $HEAD -> $b is allowed"; else bad=1; fi
           done
+          # For the same reason, a PR from another branch at the sync PR's commit would
+          # lend the sync PR its pass, so judge the sync PR too whenever it sits here.
+          if [ "$HEAD" != "$SYNC" ]; then
+            syncs=$(gh api "repos/$REPO/pulls?state=open&base=dev&head=$OWNER:$SYNC" --jq ".[] | select(.head.sha == \"$HEAD_SHA\") | .number" 2>/dev/null) || {
+              echo "::error::could not look up the release sync PR. Re-run this check."; exit 1; }
+            for n in $syncs; do
+              if check_sync "$n"; then echo "PR #$n: the release sync PR at this commit is checked"; else bad=1; fi
+            done
+          fi
           if [ "$bad" != 0 ]; then
-            echo "::error::Checks belong to the commit, so every open PR from $HEAD shares this result. Fix or close the PRs refused above, then re-run this check."
+            echo "::error::Checks belong to the commit, so every open PR at the same commit shares this result: the PRs from $HEAD, and the release sync PR when it sits there too. Fix or close the PRs refused above, then re-run this check."
             exit 1
           fi
           echo "promotion source OK"
