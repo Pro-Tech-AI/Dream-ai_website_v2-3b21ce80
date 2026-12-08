@@ -1,0 +1,33 @@
+# branch-guard freezes release while test holds a build that hasn't shipped. That
+# changes when test or production moves, not when a dev -> release PR changes, so a
+# PR that went green before TEST began would stay green. This re-runs branch-guard on
+# every open dev -> release PR whenever test or production moves, so the result
+# always matches the current freeze.
+name: release-freeze-recheck
+on:
+  push:
+    branches: [test, main, master, prod]
+permissions:
+  actions: write
+  pull-requests: read
+jobs:
+  recheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run branch-guard on open dev -> release PRs
+        env:
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shas=$(gh api "repos/$REPO/pulls?state=open&base=release&per_page=100" --jq '.[] | select(.head.ref == "dev") | .head.sha')
+          for sha in $shas; do
+            # runs come newest first; the newest branch-guard run is the one that counts
+            id=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" --jq '[.workflow_runs[] | select(.name == "branch-guard")] | first | .id // empty')
+            if [ -z "$id" ]; then echo "no branch-guard run yet for $sha"; continue; fi
+            if gh api -X POST "repos/$REPO/actions/runs/$id/rerun" >/dev/null; then
+              echo "re-ran branch-guard run $id for $sha"
+            else
+              echo "::warning::could not re-run branch-guard run $id for $sha (it may still be running). Re-run it by hand."
+            fi
+          done
