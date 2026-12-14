@@ -1,10 +1,10 @@
-# Pro Tech AI standard CI — runs on every promotion PR (dev, test, main/master).
+# Pro Tech AI standard CI — runs on every promotion PR (dev, release, test, main/master).
 # Stack-aware (Node / Python / .NET / other) and stage-aware: checks get deeper
 # as code moves up. Always produces a test report (job summary + artifact).
 name: ci
 on:
   pull_request:
-    branches: [dev, test, main, master]
+    branches: [dev, release, test, main, master]
 permissions:
   contents: read
 jobs:
@@ -66,7 +66,7 @@ jobs:
               [ -f package-lock.json ] && run_step "install" npm ci || run_step "install" npm install
               node -e "const s=require('./package.json').scripts||{};process.exit(s.lint?0:1)" && run_step "lint" npm run lint || skip_step "lint"
               node -e "const s=require('./package.json').scripts||{};process.exit(s.test?0:1)" && run_step "unit tests" npm test --silent -- --ci || skip_step "unit tests"
-              if [ "$STAGE" = "test" ] || [ "$STAGE" = "main" ] || [ "$STAGE" = "master" ]; then
+              if [ "$STAGE" = "release" ] || [ "$STAGE" = "test" ] || [ "$STAGE" = "main" ] || [ "$STAGE" = "master" ]; then
                 node -e "const s=require('./package.json').scripts||{};process.exit(s.build?0:1)" && run_step "build" npm run build || skip_step "build"
                 node -e "const s=require('./package.json').scripts||{};process.exit(s['test:integration']?0:1)" && run_step "integration tests" npm run test:integration || skip_step "integration tests"
               fi

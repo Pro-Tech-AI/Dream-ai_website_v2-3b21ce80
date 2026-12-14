@@ -1,9 +1,24 @@
 name: branch-guard
 on:
   pull_request:
-    branches: [dev, test, main, master]
+    branches: [dev, release, test, main, master]
+    # labeled/unlabeled: adding or removing release-override re-runs the check.
+    # edited: retargeting a PR to another base re-runs it against the new base.
+    # closed: a PR's check result is shared with every other PR from the same branch,
+    # so closing a refused one re-runs the check to clear the others.
+    # ready_for_review/converted_to_draft: the release sync PR must stay a draft.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, closed, ready_for_review, converted_to_draft]
+  # A review re-runs the check, so an approval given after release-override was
+  # added can lift the freeze (see below).
+  pull_request_review:
+    types: [submitted, dismissed]
+  # A merge queue runs checks against a temporary merge_group ref. Without this
+  # trigger the required branch-guard check never reports and the queue stalls.
+  merge_group:
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 jobs:
   branch-guard:
     name: branch-guard
@@ -11,14 +26,175 @@ jobs:
     steps:
       - name: Enforce promotion source branch
         env:
-          BASE: ${{ github.base_ref }}
-          HEAD: ${{ github.head_ref }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          OWNER: ${{ github.repository_owner }}
+          # base_ref and head_ref are empty on review events, so read the PR itself.
+          BASE: ${{ github.event.pull_request.base.ref }}
+          HEAD: ${{ github.event.pull_request.head.ref }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          echo "PR: $HEAD -> $BASE"
-          case "$BASE" in
-            main|master) [ "$HEAD" = "test" ] || { echo "::error::$BASE only accepts PRs from 'test' (got '$HEAD')"; exit 1; } ;;
-            test)        [ "$HEAD" = "dev" ]  || { echo "::error::test only accepts PRs from 'dev' (got '$HEAD')"; exit 1; } ;;
-            dev)         case "$HEAD" in feature/*|bugfix/*|hotfix/*) : ;; *) echo "::error::dev only accepts feature/bugfix/hotfix (got '$HEAD')"; exit 1 ;; esac ;;
-          esac
+          # In the queue the source branch was already validated when the PR was
+          # opened, and head_ref is not meaningful here, so just report success.
+          if [ "$EVENT" = "merge_group" ]; then
+            echo "merge_group: source branch already validated at PR time"
+            exit 0
+          fi
+          echo "PR #$PR: $HEAD -> $BASE ($EVENT/$ACTION)"
+
+          # Prints a fingerprint of a branch's top-level contents, leaving out .github, or
+          # nothing if it can't be read. .github is left out so that a change to workflows
+          # alone doesn't count as a build in TEST. On an error gh prints the error body
+          # to stdout, so its output only counts when it succeeds.
+          tree () { local s; s=$(gh api "repos/$REPO/git/trees/$1" --jq '[.tree[] | select(.path != ".github") | .path + "@" + .sha] | sort | join(",")' 2>/dev/null) || s=""; echo "$s"; }
+
+          # Freeze: once a build is in TEST, release takes fixes only until that build
+          # ships. Trees are compared rather than history, because main and master take
+          # squash merges and never contain test's commits. Production is main or
+          # master, or prod in the few repos that ship to it. Worked out once per run.
+          FREEZE=""
+          freeze_state () {
+            [ -z "$FREEZE" ] || return 0
+            local t m M P
+            t=$(tree test); m=$(tree main); M=$(tree master); P=$(tree prod)
+            if [ -z "$t" ]; then FREEZE=unknown
+            elif [ "$t" = "$m" ] || [ "$t" = "$M" ] || [ "$t" = "$P" ]; then FREEZE=open
+            else FREEZE=frozen; fi
+          }
+
+          refuse () { echo "::error::PR #$1 ($2 -> $3): $4"; }
+
+          # check_release HEAD PR LABELS: may HEAD go into release right now?
+          check_release () {
+            local head="$1" pr="$2" labels="$3" why="" mb ahead at ok
+            freeze_state
+            if [ "$FREEZE" = unknown ]; then
+              refuse "$pr" "$head" release "could not read the test branch to check the release freeze. Re-run this check."
+              return 1
+            fi
+            [ "$FREEZE" = frozen ] || return 0
+            if [ "$head" = dev ]; then
+              why="release is frozen: test holds a build that has not shipped to production yet. Ship it first, or fix it with bugfix/* branches cut from release."
+            else
+              # A fix must be cut from release. If it was cut from dev, or dev was merged
+              # into it, the newest dev commit it contains isn't in release yet, and the
+              # PR would carry unreleased dev work into the frozen release.
+              mb=$(gh api "repos/$REPO/compare/dev...$HEAD_SHA" --jq '.merge_base_commit.sha' 2>/dev/null) || mb=""
+              ahead=""
+              [ -n "$mb" ] && { ahead=$(gh api "repos/$REPO/compare/release...$mb" --jq '.ahead_by' 2>/dev/null) || ahead=""; }
+              if [ -z "$ahead" ]; then
+                refuse "$pr" "$head" release "could not compare this branch with dev and release. Re-run this check."
+                return 1
+              fi
+              [ "$ahead" = 0 ] || why="release is frozen and $head contains dev work that isn't in release yet. A fix must be cut from release (git checkout -b $head origin/release) and must not have dev merged into it."
+            fi
+            [ -n "$why" ] || return 0
+            case ",$labels," in
+              *,release-override,*)
+                # The override only counts with an approval given after the label went
+                # on, so whoever approved has seen that the freeze is skipped.
+                at=$(gh api "repos/$REPO/issues/$pr/events" --paginate --jq '.[] | select(.event == "labeled" and .label.name == "release-override") | .created_at' 2>/dev/null | tail -n 1) || at=""
+                ok=""
+                if [ -n "$at" ]; then
+                  ok=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate --jq ".[] | select(.state == \"APPROVED\" and .submitted_at > \"$at\") | .user.login" 2>/dev/null | head -n 1) || ok=""
+                fi
+                if [ -z "$ok" ]; then
+                  refuse "$pr" "$head" release "$why release-override is set, but no one has approved this PR since the label was added. A code owner must approve it now; their approval re-runs this check."
+                  return 1
+                fi
+                echo "::warning::PR #$pr: $why release-override is set and $ok approved after it was added, so this PR is allowed."
+                return 0 ;;
+              *)
+                refuse "$pr" "$head" release "$why If test and production drifted apart for another reason, a code owner can add the release-override label and then approve the PR."
+                return 1 ;;
+            esac
+          }
+
+          # The release -> dev sync PR is built by the release rollout's resolver, because
+          # git's own merge between these branches can quietly put back old versions of
+          # files. It may merge only once the resolver has checked the commit it is at now,
+          # which the resolver records in the PR body. Read the body live: a run started
+          # by a push sees the mark the resolver writes straight after it. It stays a draft
+          # until `rollout.py finish` marks it ready and merges it in one call, as a merge
+          # commit; a Ready click would let dev's auto-merge squash it.
+          SYNC=bugfix/sync-release-into-dev
+          check_sync () {
+            local out state draft body
+            out=$(gh api "repos/$REPO/pulls/$1" --jq '(.state // "open") + " " + ((.draft // false) | tostring) + "\n" + (.body // "")' 2>/dev/null) || {
+              refuse "$1" "$SYNC" dev "could not read this PR to check the sync. Re-run this check."
+              return 1; }
+            out=${out//$'\r'/}
+            state=${out%%$'\n'*}
+            body=${out#*$'\n'}
+            draft=${state#* }
+            state=${state%% *}
+            # merged or closed: nothing left to guard, and reopening runs this again
+            [ "$state" = open ] || return 0
+            if [ "$draft" != true ]; then
+              refuse "$1" "$SYNC" dev "this sync PR was marked ready by hand. Convert it back to a draft: the rollout merges it itself, as a merge commit, once its checks pass."
+              return 1
+            fi
+            case "$body" in
+              *"<!-- sync-resolved: $HEAD_SHA -->"*) return 0 ;;
+            esac
+            refuse "$1" "$SYNC" dev "the release rollout's resolver hasn't checked this sync PR at its current commit. Leave it as a draft: the rollout checks it, marks it and merges it."
+            return 1
+          }
+
+          # check BASE HEAD PR LABELS: may HEAD go into BASE?
+          check () {
+            local base="$1" head="$2" pr="$3" labels="$4"
+            case "$base" in
+              main|master)
+                [ "$head" = test ] || { refuse "$pr" "$head" "$base" "$base only accepts PRs from 'test'."; return 1; } ;;
+              test)
+                [ "$head" = release ] || { refuse "$pr" "$head" "$base" "test only accepts PRs from 'release'. Merge into release first."; return 1; } ;;
+              release)
+                case "$head" in
+                  dev|bugfix/*|hotfix/*) check_release "$head" "$pr" "$labels" || return 1 ;;
+                  *) refuse "$pr" "$head" "$base" "release only accepts PRs from 'dev', bugfix/* or hotfix/*."; return 1 ;;
+                esac ;;
+              dev)
+                case "$head" in
+                  feature/*|bugfix/*|hotfix/*|dependabot/*) : ;;
+                  *) refuse "$pr" "$head" "$base" "dev only accepts feature/*, bugfix/*, hotfix/* and dependabot/*."; return 1 ;;
+                esac
+                [ "$head" != "$SYNC" ] || check_sync "$pr" || return 1 ;;
+            esac
+            return 0
+          }
+
+          # A check run belongs to the head commit, not to a PR, so every open PR from
+          # this branch shares this result and the last run wins. Judge all of them, so a
+          # refused PR can't borrow a pass from a sibling PR into another base.
+          list=$(gh api "repos/$REPO/pulls?state=open&head=$OWNER:$HEAD&per_page=100" --jq '.[] | [(.number | tostring), .base.ref, ([.labels[].name] | join(","))] | @tsv' 2>/dev/null) || {
+            echo "::error::could not list the open PRs from $HEAD. Re-run this check."; exit 1; }
+          mapfile -t rows <<< "$list"
+          if [ "$ACTION" != closed ] && ! printf '%s\n' "${rows[@]}" | cut -f1 | grep -qx "$PR"; then
+            rows+=("$PR"$'\t'"$BASE"$'\t'"$LABELS")   # a PR from a fork isn't listed under $OWNER
+          fi
+          bad=0
+          for row in "${rows[@]}"; do
+            [ -n "$row" ] || continue
+            IFS=$'\t' read -r n b l <<< "$row"
+            if check "$b" "$HEAD" "$n" "$l"; then echo "PR #$n: $HEAD -> $b is allowed"; else bad=1; fi
+          done
+          # For the same reason, a PR from another branch at the sync PR's commit would
+          # lend the sync PR its pass, so judge the sync PR too whenever it sits here.
+          if [ "$HEAD" != "$SYNC" ]; then
+            syncs=$(gh api "repos/$REPO/pulls?state=open&base=dev&head=$OWNER:$SYNC" --jq ".[] | select(.head.sha == \"$HEAD_SHA\") | .number" 2>/dev/null) || {
+              echo "::error::could not look up the release sync PR. Re-run this check."; exit 1; }
+            for n in $syncs; do
+              if check_sync "$n"; then echo "PR #$n: the release sync PR at this commit is checked"; else bad=1; fi
+            done
+          fi
+          if [ "$bad" != 0 ]; then
+            echo "::error::Checks belong to the commit, so every open PR at the same commit shares this result: the PRs from $HEAD, and the release sync PR when it sits there too. Fix or close the PRs refused above, then re-run this check."
+            exit 1
+          fi
           echo "promotion source OK"
